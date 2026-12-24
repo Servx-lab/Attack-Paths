@@ -32,7 +32,7 @@ import {
   parseCloudSploitFindings,
 } from '../scanners/scannerWrappers.js';
 
-const OSV_API_URL = 'https://osv.dev/api/v1/query';
+const OSV_API_URL = 'https://api.osv.dev/v1/query';
 
 const processAny = (globalThis as any).process as any;
 
@@ -188,7 +188,7 @@ async function queryOsvForPackage(name: string, ecosystem: string, version?: str
   });
 
   if (!response.ok) {
-    return [];
+    throw new Error(`OSV lookup failed for ${name}: HTTP ${response.status}`);
   }
 
   const data = (await response.json()) as any;
@@ -229,7 +229,8 @@ export async function scanPackageDependencies(
 
   for (const [name, rawVersion] of entries) {
     const version = String(rawVersion || '').replace(/^[\^~>=<]+/, '').trim();
-    if (!version) continue;
+    // OSV ignores versions it cannot read (workspace:*, file:, latest) and returns every past advisory
+    if (!/^\d/.test(version)) continue;
 
     const vulns = await queryOsvForPackage(name, 'npm', version);
     for (const vuln of vulns) {
@@ -238,7 +239,7 @@ export async function scanPackageDependencies(
       seen.add(id);
 
       const summary = String(vuln.summary || vuln.details || `Known vulnerability in ${name}`).trim();
-      const severity = mapOsvSeverityToFindingSeverity((vuln.severity || [])[0]);
+      const severity = mapOsvSeverityToFindingSeverity(vuln.database_specific?.severity);
 
       findings.push({
         id,

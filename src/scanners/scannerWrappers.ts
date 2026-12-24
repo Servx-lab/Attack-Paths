@@ -59,7 +59,8 @@ export async function parseGitleaksFindings(repoId: string, result: ScannerRunRe
     const findings = Array.isArray(parsed) ? parsed : [];
     return findings.map((item: any) => ({
       id: makeFindingId('gitleaks', [repoId, item.Fingerprint, item.RuleID, item.File || item.file || item.Path, item.StartLine, item.EndLine].filter(Boolean).join(':') || 'unknown'),
-      severity: (item.Severity === 'high' || item.Severity === 'critical' ? 'critical' : item.Severity === 'medium' ? 'medium' : 'low') as 'critical' | 'medium' | 'low',
+      // Gitleaks reports no severity, and any exposed credential needs action
+      severity: 'critical',
       title: `Secret detected: ${item.RuleID || 'unknown rule'}`,
       detail: item.Description || item.Message || 'Potential secret detected in repository',
       file: item.File || item.file || item.Path,
@@ -118,14 +119,14 @@ export async function parseTrivyFindings(repoId: string, result: ScannerRunResul
       if (Array.isArray(item?.Misconfigurations)) {
         for (const misconf of item.Misconfigurations) {
           findings.push({
-            id: makeFindingId('trivy', misconf.RuleID || 'unknown'),
+            id: makeFindingId('trivy', [repoId, item.Target, misconf.ID || misconf.RuleID, misconf.CauseMetadata?.StartLine].filter(Boolean).join(':') || 'unknown'),
             severity: (misconf.Severity === 'CRITICAL' || misconf.Severity === 'HIGH' ? 'critical' :
               misconf.Severity === 'MEDIUM' ? 'medium' : 'low') as 'critical' | 'medium' | 'low',
-            title: misconf.Title || misconf.RuleID || 'IaC misconfiguration',
+            title: misconf.Title || misconf.ID || misconf.RuleID || 'IaC misconfiguration',
             detail: misconf.Description || 'Infrastructure as Code issue detected',
             file: item.Target,
             source: 'iac_scan',
-            metadata: { ruleId: misconf.RuleID, category: misconf.Category },
+            metadata: { ruleId: misconf.ID || misconf.RuleID, category: misconf.Category },
           });
         }
       }
@@ -256,9 +257,9 @@ export async function runGitleaks(params: {
   const { repoDir, jobDir, timeoutMs = 10 * 60 * 1000 } = params;
 
   const artifactPath = path.join(jobDir, 'gitleaks-report.json');
-  const args = ['detect', '--source', repoDir, '--report-path', artifactPath, '--report-format', 'json', '--no-git', '--redact'];
+  const args = ['detect', '--source', '.', '--report-path', artifactPath, '--report-format', 'json', '--no-git', '--redact'];
 
-  const result = await spawnScanner('gitleaks', args, jobDir, timeoutMs, artifactPath);
+  const result = await spawnScanner('gitleaks', args, repoDir, timeoutMs, artifactPath);
   if (result.status === 'skipped') return result;
 
   let findingsCount = 0;
@@ -294,7 +295,7 @@ export async function runTrivy(params: {
       const raw = await fs.readFile(result.artifacts[0].path, 'utf8');
       const parsed = JSON.parse(raw);
       const results = parsed?.Results || parsed?.results || [];
-      findingsCount = results.reduce((acc: number, item: any) => acc + (Array.isArray(item?.Vulnerabilities) ? item.Vulnerabilities.length : 0), 0);
+      findingsCount = results.reduce((acc: number, item: any) => acc + (item?.Vulnerabilities?.length || 0) + (item?.Misconfigurations?.length || 0) + (item?.Secrets?.length || 0), 0);
     } catch {
       findingsCount = 0;
     }
@@ -314,7 +315,7 @@ export async function runSemgrep(params: {
   // `--no-ansi` is not accepted by older supported Semgrep releases. Keep
   // Semgrep's own state inside the throwaway job workspace rather than its
   // user home, which is often read-only in containers and sandboxes.
-  const args = ['scan', '--json', '--output', artifactPath, '--quiet', '--metrics=off', '--config', 'p/default', repoDir];
+  const args = ['scan', '--json', '--output', artifactPath, '--quiet', '--metrics=off', '--config', 'p/default', '.'];
   const semgrepEnv = {
     SEMGREP_SEND_METRICS: 'off',
     SEMGREP_SETTINGS_FILE: path.join(jobDir, 'semgrep-settings.yml'),
@@ -322,7 +323,7 @@ export async function runSemgrep(params: {
     SEMGREP_VERSION_CACHE_PATH: path.join(jobDir, 'semgrep-version-cache.json'),
   };
 
-  const result = await spawnScanner('semgrep', args, jobDir, timeoutMs, artifactPath, semgrepEnv);
+  const result = await spawnScanner('semgrep', args, repoDir, timeoutMs, artifactPath, semgrepEnv);
   if (result.status === 'skipped') return result;
 
   let findingsCount = 0;
@@ -347,7 +348,7 @@ export async function runSyft(params: {
   const { target, jobDir, timeoutMs = 10 * 60 * 1000 } = params;
 
   const artifactPath = path.join(jobDir, 'syft-sbom.json');
-  const args = ['scan', target, '-o', `json:${artifactPath}`];
+  const args = ['scan', target, '-o', `json=${artifactPath}`];
 
   const result = await spawnScanner('syft', args, jobDir, timeoutMs, artifactPath);
   if (result.status === 'skipped') return result;
@@ -357,9 +358,9 @@ export async function runSyft(params: {
     try {
       const raw = await fs.readFile(result.artifacts[0].path, 'utf8');
       const parsed = JSON.parse(raw);
-      findingsCount = Array.isArray(parsed?.artifacts) ? parsed.artifacts.length : 1;
+      findingsCount = Array.isArray(parsed?.artifacts) ? parsed.artifacts.length : 0;
     } catch {
-      findingsCount = 1;
+      findingsCount = 0;
     }
   }
 
@@ -391,6 +392,22 @@ export async function runCloudSploit(params: {
   }
 
   return { ...result, findingsCount };
+}
+
+/** Exit codes that mean the scan finished. Gitleaks exits 1 when it finds a secret; for the others 1 is an error. */
+const FINISHED_EXIT_CODES: Record<string, number[]> = { gitleaks: [0, 1], node: [0, 1] };
+
+/** Returns why the report cannot be trusted, or undefined. An unreadable report must never pass as "no findings". */
+async function reportProblem(command: string, artifactPath: string): Promise<string | undefined> {
+  try {
+    const raw = await fs.readFile(artifactPath, 'utf8');
+    // Nuclei writes one JSON object per line, and nothing when it finds nothing
+    if (command !== 'nuclei') JSON.parse(raw);
+    return undefined;
+  } catch (error: any) {
+    if (command === 'nuclei' && error?.code === 'ENOENT') return undefined;
+    return error?.code === 'ENOENT' ? `${command} did not write a report.` : `${command} wrote an unreadable report.`;
+  }
 }
 
 async function spawnScanner(
@@ -429,6 +446,9 @@ async function spawnScanner(
     };
   }
 
+  // A report left by an earlier attempt must not pass as this run's result
+  await fs.rm(artifactPath, { force: true });
+
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd,
@@ -443,7 +463,7 @@ async function spawnScanner(
     const timer = setTimeout(async () => {
       if (finished) return;
       finished = true;
-      try { child.kill('SIGTERM'); } catch {}
+      try { child.kill('SIGTERM'); } catch { /* process already exited */ }
       if (artifactPath && stdout) {
         await fs.writeFile(artifactPath, Buffer.from(stdout, 'utf8')).catch(() => {});
       }
@@ -484,16 +504,23 @@ async function spawnScanner(
       finished = true;
       clearTimeout(timer);
 
-      if (artifactPath) {
-        await fs.writeFile(artifactPath, Buffer.from(stdout || '', 'utf8')).catch(() => {});
+      // Scanners write their own report. Use stdout only when they did not, and never overwrite it.
+      if (stdout.trim()) {
+        await fs.writeFile(artifactPath, stdout, { encoding: 'utf8', flag: 'wx' }).catch(() => {});
       }
+
+      const exitedOk = (FINISHED_EXIT_CODES[command] || [0]).includes(code ?? -1);
+      const error = exitedOk
+        ? await reportProblem(command, artifactPath)
+        : stderr.trim().slice(-2_000) || `exit code ${code}`;
+      const size = await fs.stat(artifactPath).then((stat) => stat.size).catch(() => undefined);
 
       resolve({
         tool: command,
-        status: code === 0 || code === 1 ? 'ran' : 'failed',
+        status: error ? 'failed' : 'ran',
         findingsCount: 0,
-        artifacts: artifactPath ? [{ tool: command, kind: 'report', path: artifactPath, sizeBytes: Buffer.byteLength(stdout || '', 'utf8') }] : [],
-        error: code === 0 || code === 1 ? undefined : stderr || `exit code ${code}`,
+        artifacts: size === undefined ? [] : [{ tool: command, kind: 'report', path: artifactPath, sizeBytes: size }],
+        error,
         rawExitCode: code ?? undefined,
       });
     });

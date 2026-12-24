@@ -90,11 +90,16 @@ export async function runRemoteAttackPathsJob(input: RemoteScanInput, reporter: 
     toolStatuses.push(syft);
     assertNotCancelled(signal);
 
+    // A tool that did not finish leaves a gap, so the scan must not read as a clean, full one
+    for (const tool of toolStatuses) {
+      if (tool.status !== 'ran') failedScanners.push({ scanner: tool.tool, error: safeError(tool.error || 'did not finish') });
+    }
+
     const [builtinSecrets, builtinSast, builtinIac, builtinSbom, builtinCspm, gitleaksFindings, semgrepFindings, trivyFindings, syftFindings] = await Promise.all([
       scanForSecrets(repoId, files), scanForSastPatterns(repoId, files), scanForIacIssues(repoId, files), extractSbomManifest(repoId, files), scanForCspmConfigs(repoId, files),
       parseGitleaksFindings(repoId, gitleaks), parseSemgrepFindings(repoId, semgrep), parseTrivyFindings(repoId, trivy), parseSyftFindings(repoId, syft),
     ]);
-    const secretFindings = [...builtinSecrets, ...gitleaksFindings];
+    const secretFindings = [...builtinSecrets, ...gitleaksFindings, ...trivyFindings.filter((finding) => finding.source === 'secret_scan')];
     const sastFindings = [...builtinSast, ...semgrepFindings];
     const iacFindings = [...builtinIac, ...trivyFindings.filter((finding) => finding.source === 'iac_scan')];
     const packageScanFindings = [...packageFindings, ...trivyFindings.filter((finding) => finding.source === 'package_scan')];

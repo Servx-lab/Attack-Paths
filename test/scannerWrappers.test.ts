@@ -8,6 +8,8 @@ import {
   parseSemgrepFindings,
   parseSyftFindings,
   parseTrivyFindings,
+  runGitleaks,
+  runTrivy,
 } from '../src/scanners/scannerWrappers.js';
 import type { ScannerRunResult } from '../src/scanners/scannerRunner.js';
 
@@ -46,4 +48,36 @@ test('normalizes known-positive scanner reports without retaining a secret value
   assert.deepEqual(new Set(trivyFindings.map((finding) => finding.source)), new Set(['package_scan', 'iac_scan', 'secret_scan']));
   assert.equal(syftFindings[0].source, 'sbom_scan');
   assert.equal(JSON.stringify(trivyFindings).includes('matched-secret-value'), false);
+});
+
+/** Puts a fake CLI on PATH that runs `script`, with $REPORT set to the --output/--report-path value. */
+async function withFakeCli<T>(name: string, script: string, run: () => Promise<T>): Promise<T> {
+  const binDir = await fs.mkdtemp(path.join(jobDir, 'bin-'));
+  const findReport = 'while [ $# -gt 0 ]; do case "$1" in --output|--report-path) REPORT="$2";; esac; shift; done';
+  await fs.writeFile(path.join(binDir, name), `#!/bin/sh\n${findReport}\n${script}\n`, { mode: 0o755 });
+  const originalPath = process.env.PATH;
+  process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+  try {
+    return await run();
+  } finally {
+    process.env.PATH = originalPath;
+  }
+}
+
+test('keeps the report a scanner wrote itself', async () => {
+  const result = await withFakeCli('gitleaks', `echo '[{"RuleID":"key","File":"a.ts","StartLine":1}]' > "$REPORT"; echo 'leaks found'; exit 1`,
+    () => runGitleaks({ repoDir: jobDir, jobDir }));
+  assert.equal(result.status, 'ran');
+  assert.equal((await parseGitleaksFindings('repo', result)).length, 1);
+});
+
+test('marks a scanner as failed when it errors or leaves no usable report', async () => {
+  const crashed = await withFakeCli('trivy', 'echo "no database" >&2; exit 1', () => runTrivy({ target: jobDir, jobDir }));
+  assert.equal(crashed.status, 'failed');
+  assert.match(crashed.error || '', /no database/);
+
+  // The report from the run before this one must not be reused
+  const silent = await withFakeCli('gitleaks', 'exit 0', () => runGitleaks({ repoDir: jobDir, jobDir }));
+  assert.equal(silent.status, 'failed');
+  assert.match(silent.error || '', /did not write a report/);
 });

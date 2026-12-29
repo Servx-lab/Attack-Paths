@@ -2,7 +2,7 @@
 
 > [!IMPORTANT]
 > **Two-Tier Documentation Strategy:** 
-> - **Tier 1 (Macro):** For overarching system architecture, environment registries, and deep-dive Master Guides, visit the [servx-docs](../servx-docs) repository.
+> - **Tier 1 (Macro):** For overarching system architecture, environment registries, and deep-dive Master Guides, visit the [Docs](https://github.com/Servx-lab/Docs) repository.
 > - **Tier 2 (Micro):** For granular feature explanations, local API specs, and component-level information, browse the local `docs/` directory.
 
 This repository is the isolated repository-scan executor for ServX. It is not

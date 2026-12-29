@@ -20,14 +20,6 @@
     "puppeteer": "^25.3.0",
     "zod": "^4.6.7"
   },
-  "optionalDependencies": {
-    "cloudsploit": "^1.0.0",
-    "gitleaks": "^8.18.0",
-    "nuclei": "^3.3.0",
-    "semgrep": "^1.55.0",
-    "syft": "^1.0.0",
-    "trivy": "^0.48.0"
-  },
   "devDependencies": {
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
